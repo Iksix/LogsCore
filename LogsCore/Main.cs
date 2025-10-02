@@ -1,9 +1,8 @@
 ﻿using CounterStrikeSharp.API.Core;
-using CounterStrikeSharp.API.Core.Attributes.Registration;
 using CounterStrikeSharp.API.Core.Capabilities;
-using CounterStrikeSharp.API.Modules.Commands;
 using Discord;
 using Discord.WebSocket;
+using Discord.Webhook;
 using LogsApi;
 
 namespace LogsCore;
@@ -11,6 +10,8 @@ namespace LogsCore;
 public class PluginConfig : BasePluginConfig
 {
     public string DiscordBotToken { get; set; } = string.Empty;
+
+    public Dictionary<ulong, string> DiscordWebhooks { get; set; } = new();
     public string VkToken { get; set; } = string.Empty;
 }
 
@@ -24,9 +25,11 @@ public class Main : BasePlugin, IPluginConfig<PluginConfig>
     public static BasePlugin Instance = null!;
 
     private PluginCapability<ILogsApi> _pluginCapability { get; } = new("logs:core");
-    public PluginConfig Config {get; set;} = null!;
-    public static PluginConfig sConfig {get; set;} = null!;
-    private static DiscordSocketClient _client = null!;
+    public PluginConfig Config { get; set; } = null!;
+    public static PluginConfig sConfig { get; set; } = null!;
+
+    private static DiscordSocketClient? _client;
+    private static Dictionary<ulong, DiscordWebhookClient> _webhookClients = new();
     private Api _api = null!;
 
     public override void Load(bool hotReload)
@@ -36,17 +39,25 @@ public class Main : BasePlugin, IPluginConfig<PluginConfig>
         Capabilities.RegisterPluginCapability(_pluginCapability, () => _api);
         LogsCoreUtils.Api = _api;
 
-        if (Config.DiscordBotToken != string.Empty)
-        Task.Run(async () => {
-            await StartBot();
-        });
+        if (!string.IsNullOrEmpty(Config.DiscordBotToken))
+            Task.Run(async () => { await StartBot(); });
+
+        if (Config.DiscordWebhooks.Count > 0)
+        {
+            foreach (var kv in Config.DiscordWebhooks)
+            {
+                _webhookClients[kv.Key] = new DiscordWebhookClient(kv.Value);
+                Console.WriteLine($"LogsCore DISCORD: webhook client initialized for channel {kv.Key}");
+            }
+        }
     }
 
     private async Task StartBot()
     {
         try
         {
-            var config = new DiscordSocketConfig() {
+            var config = new DiscordSocketConfig
+            {
                 GatewayIntents = GatewayIntents.MessageContent
             };
             _client = new DiscordSocketClient(config);
@@ -72,24 +83,33 @@ public class Main : BasePlugin, IPluginConfig<PluginConfig>
         Console.WriteLine("LogsCore DISCORD: " + message.Message);
     }
 
-    public static async Task SendEmbed(Embed embed, ulong channelId)
+    public static async Task SendEmbed(Embed embed, ulong channelId = 0)
     {
-        Console.WriteLine("Send embed");
-        var channel = await _client.GetChannelAsync(channelId) as IMessageChannel;
-        if (channel == null)
+        if (_client != null && channelId != 0)
         {
-            return;
+            Console.WriteLine("Send embed with discord bot");
+            var channel = await _client.GetChannelAsync(channelId) as IMessageChannel;
+            if (channel != null)
+                await channel.SendMessageAsync(embed: embed);
         }
-        await channel.SendMessageAsync(embed: embed);
+
+        if (_webhookClients.TryGetValue(channelId, out var webhook))
+        {
+            Console.WriteLine($"Send embed with webhook for channel {channelId}");
+            await webhook.SendMessageAsync(embeds: new[] { embed });
+        }
     }
+
     public override void Unload(bool hotReload)
     {
-        if (Config.DiscordBotToken != string.Empty)
+        if (_client != null)
         {
-            Task.Run(async () => {
-                await _client.StopAsync();
-            });
+            Task.Run(async () => { await _client.StopAsync(); });
         }
+
+        foreach (var wh in _webhookClients.Values)
+            wh.Dispose();
+        _webhookClients.Clear();
     }
 
     public void OnConfigParsed(PluginConfig config)
@@ -116,9 +136,7 @@ public class Api : ILogsApi
     public void RegisterLogger(ILogger logger)
     {
         if (Loggers.ContainsKey(logger.LoggerName))
-        {
             throw new Exception("Logger with same name already registered");
-        }
         Loggers.Add(logger.LoggerName, logger);
     }
 }
